@@ -24,7 +24,6 @@
 
 package org.oclc.oai.harvester2.verb;
 
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -33,14 +32,13 @@ import java.io.UnsupportedEncodingException;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URL;
-import java.util.Date;
+
 import java.util.HashMap;
 import java.util.StringTokenizer;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.InflaterInputStream;
 import java.util.zip.ZipInputStream;
 
-import javax.net.ssl.HttpsURLConnection;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
@@ -187,6 +185,14 @@ public abstract class HarvesterVerb {
 		harvest(requestURL);
 	}
 
+    /** Convert a delay in seconds or an HTTP date to the time remaining before the next request. */
+    static long retryDelayMillis(HttpURLConnection connection, long now) {
+        long seconds = connection.getHeaderFieldLong("Retry-After", -1);
+        if (seconds >= 0) return java.util.concurrent.TimeUnit.SECONDS.toMillis(seconds);
+        long deadline = connection.getHeaderFieldDate("Retry-After", -1);
+        return deadline < 0 ? -1 : Math.max(0, deadline - now);
+    }
+
 	/**
 	 * Preforms the OAI request
 	 * 
@@ -211,69 +217,23 @@ public abstract class HarvesterVerb {
 		}
 			
 		HttpURLConnection con = null;
-		int responseCode = 0;
-		
-		int i = 0;
-		do {
-
-			logger.debug("try:" + i + " getting requestURL: "+ requestURL);
-			// " :Comenzando: " + requestURL);
-
-			
-			try { // get the connection
-				if ( requestURL.startsWith("https") ) {
-					con = (HttpsURLConnection) new URL(requestURL).openConnection();
-			    }
-			    else {
-			    	con  = (HttpURLConnection) new URL(requestURL).openConnection();
-			    }
-			} catch ( IOException e) {
-				throw new RecoverableHarvestingException("Connection Error: " + requestURL + " :: " + e.getMessage(), e);
-			}
-			
-			con.setReadTimeout(MAX_REQUEST_TIME * 1000);
-
-			con.setRequestProperty("User-Agent", "OAIHarvester/2.0");
-			con.setRequestProperty("Accept-Encoding", "compress, gzip, identify");
-			con.setRequestProperty("Accept", "application/xml, text/xml");
-
-			try {
-				responseCode = con.getResponseCode();
-				logger.debug(requestURL + " responseCode=" + responseCode);
-
-			} catch (FileNotFoundException e) {
-				// assume it's a 503 response
-				logger.debug(requestURL + " File not found", e);
-				responseCode = HttpURLConnection.HTTP_UNAVAILABLE;
-			} catch (IOException e) {
-				throw new RecoverableHarvestingException("Connection Error: " + requestURL + " :: " + e.getMessage(), e);
-			}
-
-			if (responseCode == HttpURLConnection.HTTP_UNAVAILABLE) {
-				long retrySeconds = con.getHeaderFieldInt("Retry-After", -1);
-				if (retrySeconds == -1) {
-					long now = (new Date()).getTime();
-					long retryDate = con.getHeaderFieldDate("Retry-After", now);
-					retrySeconds = retryDate - now;
-				}
-				if (retrySeconds == 0) { // Apparently, it's a bad URL
-					throw new RecoverableHarvestingException("Invalid URL: " + requestURL + " :: HTTP_UNAVAILABLE " );
-				}
-				logger.error("Server response: Retry-After=" +retrySeconds);
-				if (retrySeconds > 0) {
-					try {
-						Thread.sleep(retrySeconds * 1000);
-					} catch (InterruptedException ex) {
-						ex.printStackTrace();
-					}
-				}
-			}
-
-			i++;
-		} while (responseCode == HttpURLConnection.HTTP_UNAVAILABLE);
-
-		// logger.debug("OCLC Harvester 2: Finalizando Get: "+
-		// requestURL);
+        try {
+            con = (HttpURLConnection) new URL(requestURL).openConnection();
+            con.setConnectTimeout(MAX_REQUEST_TIME * 1000);
+            con.setReadTimeout(MAX_REQUEST_TIME * 1000);
+            con.setRequestProperty("User-Agent", "OAIHarvester/2.0");
+            con.setRequestProperty("Accept-Encoding", "compress, gzip, identify");
+            con.setRequestProperty("Accept", "application/xml, text/xml");
+            if (con.getResponseCode() == HttpURLConnection.HTTP_UNAVAILABLE) {
+                // The harvesting job owns the retry budget for each resumption token.
+                long delay = retryDelayMillis(con, System.currentTimeMillis());
+                con.disconnect();
+                throw new RecoverableHarvestingException("HTTP 503 from " + requestURL, delay);
+            }
+        } catch (IOException e) {
+            if (con != null) con.disconnect();
+            throw new RecoverableHarvestingException("Connection error: " + requestURL, e);
+        }
 
 		String contentEncoding = con.getHeaderField("Content-Encoding");
 		logger.debug("contentEncoding=" + contentEncoding);
@@ -291,6 +251,7 @@ public abstract class HarvesterVerb {
 				in = con.getInputStream();
 			}
 		} catch (IOException e) {
+			con.disconnect();
 			throw new RecoverableHarvestingException("Connection error (getting/decompressing bytes from input stream): " + requestURL + " :: " + e.getMessage(), e);
 		}
 
@@ -299,23 +260,22 @@ public abstract class HarvesterVerb {
 		// requestURL);
 
 		String xmlString = "";
-		Boolean debug = true;
+
 		InputSource data;
 		
 		try {
 			
-			// si esta en modo debug va a conservar el xmlString para poder informar en caso de errores
-			if (logger.isDebugEnabled()) {		
+			// Debug logging captures the same character stream that the parser normally reads.
+			var reader = new InvalidXMLCharFilterReader(new InputStreamReader(in, "UTF8"));
+			if (logger.isDebugEnabled()) {
 				StringWriter writer = new StringWriter();
-				IOUtils.copy(in, writer, "UTF8");
+				IOUtils.copy(reader, writer);
 				xmlString = writer.toString();
-				data = new InputSource(new java.io.StringReader(xmlString));				
+				data = new InputSource(new java.io.StringReader(xmlString));
 			} else {
-				InputStreamReader isr = new InputStreamReader(in, "UTF8");
-				InvalidXMLCharFilterReader reader = new InvalidXMLCharFilterReader(isr);
 				data = new InputSource(reader);
 			}
-			
+
 			Thread t = Thread.currentThread();
 			DocumentBuilder builder = (DocumentBuilder) builderMap.get(t);
 			if (builder == null) {
@@ -338,8 +298,6 @@ public abstract class HarvesterVerb {
 	
 			// logger.debug("OCLC Harvester 2: Finalizado: " +requestURL);
 	
-			con.disconnect();
-			
 		} catch (UnsupportedEncodingException e) {
 			throw new FatalHarvestingException("Parsing XML (UnsupportedEncodingException): " + requestURL + " :: " + e.getMessage(), e);
 		} catch (ParserConfigurationException e) {
@@ -353,7 +311,9 @@ public abstract class HarvesterVerb {
 
 		} catch (IOException e) {
 			throw new FatalHarvestingException("Parsing XML (SAXException): " + requestURL + " :: " + e.getMessage(), e);
-		}
+        } finally {
+            con.disconnect();
+        }
 
 	}
 
