@@ -24,6 +24,16 @@
 package org.oclc.oai.harvester2.verb;
 
 public class RecoverableHarvestingException extends Exception {
+    private long retryAfterMillis = -1;
+
+    /** A nonnegative delay comes from the repository's Retry-After header. */
+    public RecoverableHarvestingException(String message, long retryAfterMillis) {
+        super(message);
+        this.retryAfterMillis = retryAfterMillis;
+    }
+
+    public long getRetryAfterMillis() { return retryAfterMillis; }
+
 
 	public RecoverableHarvestingException() {
 		// TODO Auto-generated constructor stub

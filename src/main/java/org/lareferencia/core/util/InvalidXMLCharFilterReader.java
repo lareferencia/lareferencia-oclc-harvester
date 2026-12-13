@@ -23,58 +23,82 @@
  */
 package org.lareferencia.core.util;
 
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-
+import java.io.BufferedReader;
 import java.io.FilterReader;
 import java.io.IOException;
 import java.io.Reader;
+import java.util.Objects;
 
+/** Removes forbidden XML 1.0 characters while preserving supplementary Unicode characters. */
 public class InvalidXMLCharFilterReader extends FilterReader {
-	
-	private static Logger logger = LogManager.getLogger(InvalidXMLCharFilterReader.class);
+    private int lookahead = -1;
+    private int markedLookahead, markedLowSurrogate;
+    private int pendingLowSurrogate = -1;
 
+    public InvalidXMLCharFilterReader(Reader input) {
+        super(new BufferedReader(input));
+    }
 
-	public InvalidXMLCharFilterReader(Reader in) {
-		super(in);
-	}
+    @Override
+    public int read() throws IOException {
+        if (pendingLowSurrogate != -1) {
+            int low = pendingLowSurrogate;
+            pendingLowSurrogate = -1;
+            return low;
+        }
+        while (true) {
+            int c = lookahead == -1 ? in.read() : lookahead;
+            lookahead = -1;
+            if (c == -1) return -1;
+            if (Character.isHighSurrogate((char) c)) {
+                int next = in.read();
+                if (next != -1 && Character.isLowSurrogate((char) next)) {
+                    pendingLowSurrogate = next;
+                    return c;
+                }
+                lookahead = next;
+            } else if (c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0xd7ff)
+                    || (c >= 0xe000 && c <= 0xfffd)) {
+                return c;
+            }
+        }
+    }
 
-	public int read() throws IOException {
-		char[] buf = new char[1];
-		int result = read(buf, 0, 1);
-		if (result == -1)
-			return -1;
-		else
-			return (int) buf[0];
-	}
+    @Override
+    public int read(char[] buffer, int offset, int length) throws IOException {
+        Objects.checkFromIndexSize(offset, length, buffer.length);
+        for (int i = 0; i < length; i++) {
+            int c = read();
+            if (c == -1) return i == 0 ? -1 : i;
+            buffer[offset + i] = (char) c;
+        }
+        return length;
+    }
 
-	public int read(char[] buf, int from, int len) throws IOException {
-		int count = 0;
-		while (count == 0) {
-			count = in.read(buf, from, len);
-			if (count == -1)
-				return -1;
+    @Override
+    public boolean ready() throws IOException {
+        return pendingLowSurrogate != -1 || lookahead != -1 || super.ready();
+    }
 
-			int last = from;
-			for (int i = from; i < from + count; i++) {
-				if (!isBadXMLChar(buf[i])) {
-					buf[last++] = buf[i];
-				} else {
-					logger.debug("Char XML inválido eliminado: " + String.format("%04x", (int)buf[i]));
-				}
-			}
+    @Override
+    public void mark(int limit) throws IOException {
+        super.mark(limit);
+        markedLookahead = lookahead;
+        markedLowSurrogate = pendingLowSurrogate;
+    }
 
-			count = last - from;
-		}
-		return count;
-	}
+    @Override
+    public void reset() throws IOException {
+        super.reset();
+        lookahead = markedLookahead;
+        pendingLowSurrogate = markedLowSurrogate;
+    }
 
-	private boolean isBadXMLChar(char c) {
-
-		if ((c == 0x9) || (c == 0xA) || (c == 0xD) || ((c >= 0x20) && (c <= 0xD7FF)) || ((c >= 0xE000) && (c <= 0xFFFD)) || ((c >= 0x10000) && (c <= 0x10FFFF))) {
-			return false;
-		}
-		return true;
-	}
-
+    @Override
+    public long skip(long count) throws IOException {
+        if (count < 0) throw new IllegalArgumentException("Negative skip");
+        long skipped = 0;
+        while (skipped < count && read() != -1) skipped++;
+        return skipped;
+    }
 }
